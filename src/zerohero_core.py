@@ -13,24 +13,44 @@ upgrade through the Store's own transaction flow:
   3. M5CardputerZero-AppStore --finalize-package upgrade <uuid> <tx>
      (checks the real dpkg state and updates the Store's records)
 
+Nothing here trusts a file name. Installed versions come from dpkg, the list
+of apps comes from the catalog the Store itself is using (whichever server it
+is set to), versions are compared the way dpkg compares them, and a downloaded
+package is checked by the name and version written inside it.
+
+The install work runs in a systemd unit of its own: some packages restart the
+launcher from their install script, and an updater running underneath the
+launcher would be killed half way through.
+
 CLI:
   zerohero            list available updates
   zerohero --apply    install all available updates
 """
+import fcntl
+import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 REGISTRY = "https://cardputerzero.github.io/generated/registry.json"
 STORE_BIN = "/usr/share/APPLaunch/bin/M5CardputerZero-AppStore"
 STATE = os.environ.get("M5APPSTORE_STATE_DIR",
                        os.path.expanduser("~/.local/share/cardputerzero-appstore"))
 PENDING = os.path.join(STATE, "pending-package.json")
+STORE_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                           "cardputerzero-appstore")
+WORK = os.environ.get("ZEROHERO_STATE_DIR") or os.path.expanduser("~/.config/zerohero")
+WORKER_LOCK = os.path.join(WORK, "worker.lock")
 SELF_PACKAGE = "zerohero"
+
+NEEDS_SUDO = ("sudo asks for a password on this account and 0Hero needs it not to. "
+              "How: github.com/Irak4t0n/zerohero#sudo")
 
 ENV = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive"]
 
@@ -43,19 +63,73 @@ class Update:
 
 
 def vtuple(v):
-    return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.\-+~]", str(v)))
+    """A version as numbers. Only the fallback for when dpkg cannot be asked."""
+    parts = []
+    for piece in re.split(r"[.\-+~_:]", str(v)):
+        digits = re.search(r"\d+", piece)
+        parts.append(int(digits.group()) if digits else 0)
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def newer(new, have):
+    """True when version `new` is later than `have`, by dpkg's own rules."""
+    new, have = str(new).strip(), str(have).strip()
+    if not new or new == have:
+        return False
+    if not have:
+        return True
+    try:
+        r = subprocess.run(["dpkg", "--compare-versions", new, "gt", have],
+                           capture_output=True, timeout=20)
+        if r.returncode in (0, 1) and not r.stderr.strip():
+            return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return vtuple(new) > vtuple(have)
+
+
+def dpkg_versions(packages):
+    """{package: installed version} for the packages dpkg has fully installed."""
+    packages = sorted({p for p in packages if p})
+    if not packages:
+        return {}
+    try:
+        r = subprocess.run(["dpkg-query", "-W", "-f=${Package}\\t${Version}\\t${db:Status-Abbrev}\\n"] + packages,
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found = {}
+    for line in r.stdout.splitlines():
+        name, _, rest = line.partition("\t")
+        version, _, state = rest.partition("\t")
+        if name and version and state.startswith("ii"):
+            found[name] = version
+    return found
 
 
 def installed_apps():
+    """{store id: (package, installed version)} for every app the Store installed.
+
+    The Store's record names the package; the version is whatever dpkg says is
+    installed now. The version in the recorded file name is only used when dpkg
+    does not know the package.
+    """
     with open(os.path.join(STATE, "installed.json")) as f:
         inst = json.load(f)
-    out = {}
+    named = {}
     for uuid, meta in inst.items():
-        base = re.sub(r"^[0-9a-f]{12,}-", "", os.path.basename(meta.get("deb_path", "")))
+        if not isinstance(meta, dict):
+            continue
+        base = re.sub(r"^[0-9a-f]{12,}-", "", os.path.basename(meta.get("deb_path", "") or ""))
         m = re.match(r"(.+)_([^_]+)_[^_]+\.deb$", base)
-        if m:
-            out[uuid] = (m.group(1), m.group(2))
-    return out
+        package = meta.get("package") or (m.group(1) if m else "")
+        if package:
+            named[uuid] = (package, m.group(2) if m else "")
+    real = dpkg_versions(p for p, _ in named.values())
+    return {uuid: (package, real.get(package) or guess) for uuid, (package, guess) in named.items()
+            if real.get(package) or guess}
 
 
 def _fetch_registry():
@@ -80,17 +154,74 @@ def _fetch_registry():
     raise last or RuntimeError("registry download failed")
 
 
-def registry_apps():
-    reg = _fetch_registry()
-    return [a for a in reg.get("apps", []) if isinstance(a, dict)]
-
-
 def sync_catalog():
-    """Refresh the Store's own catalog cache so prepare fetches the new versions."""
+    """Ask the Store to refresh its catalog. True when it says it did."""
     try:
-        subprocess.run([STORE_BIN, "--sync"], capture_output=True, text=True, timeout=300)
-    except subprocess.TimeoutExpired:
-        pass
+        r = subprocess.run([STORE_BIN, "--sync"], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(line.startswith("SYNC\t1") for line in r.stdout.splitlines())
+
+
+def store_catalog():
+    """The catalog the Store is using right now, or None.
+
+    The Store can be set to different servers (Auto, Default, CN) and keeps one
+    cached catalog per server. The one it has just refreshed is the one it will
+    look apps up in, so that is the one to read: ids always match.
+    """
+    files = glob.glob(os.path.join(STORE_CACHE, "registry-*.json"))
+    for path in sorted(files, key=os.path.getmtime, reverse=True):
+        try:
+            with open(path) as f:
+                reg = json.load(f)
+        except (OSError, ValueError):
+            continue
+        apps = catalog_apps(reg)
+        if apps:
+            return apps
+    return None
+
+
+def catalog_apps(reg):
+    """The app list out of a catalog file, in any of the shapes it comes in: the
+    Store's cache ({"full": {"apps": [...]}, "index": {...}}), the public registry
+    ({"apps": [...]}), or a bare list."""
+    candidates = [reg]
+    if isinstance(reg, dict):
+        candidates = [reg.get("full"), reg.get("index"), reg]
+    for part in candidates:
+        apps = part.get("apps") if isinstance(part, dict) else part
+        if isinstance(apps, list):
+            apps = [a for a in apps if isinstance(a, dict)]
+            if apps:
+                return apps
+    return []
+
+
+CATALOG_FRESH = 600     # seconds: a catalog this recent is not downloaded again
+
+
+def catalog_age():
+    """Seconds since the Store last refreshed a catalog, or None when it has none."""
+    files = glob.glob(os.path.join(STORE_CACHE, "registry-*.json"))
+    try:
+        return time.time() - max(os.path.getmtime(f) for f in files) if files else None
+    except OSError:
+        return None
+
+
+def registry_apps(refresh=True):
+    # The refresh can take half a minute on slow Wi-Fi, so it is skipped when the
+    # Store has only just done one. Nothing depends on it for safety: a package
+    # that is not newer than the installed one is refused when it is prepared.
+    age = catalog_age()
+    if refresh and (age is None or age > CATALOG_FRESH):
+        sync_catalog()
+    apps = store_catalog()
+    if apps is not None:
+        return apps
+    return catalog_apps(_fetch_registry())   # no Store cache at all: read the public registry
 
 
 def store_busy():
@@ -102,15 +233,15 @@ def can_sudo():
     return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
 
 
-def find_updates():
+def find_updates(refresh=True):
     inst = installed_apps()
-    apps = registry_apps()
+    apps = registry_apps(refresh)
     by_uuid = {a["uuid"]: a for a in apps if a.get("uuid")}
     by_pkg = {(a.get("download") or {}).get("package"): a for a in apps}
     ups = []
     for uuid, (pkg, have) in inst.items():
         a = by_uuid.get(uuid) or by_pkg.get(pkg)
-        if a and a.get("version") and vtuple(a["version"]) > vtuple(have):
+        if a and a.get("uuid") and a.get("version") and newer(a["version"], have):
             ups.append(Update(a["uuid"], a.get("title") or pkg, pkg, have, a["version"]))
     # update 0Hero itself last so a self-update never cuts the run short
     ups.sort(key=lambda u: (u.package == SELF_PACKAGE, u.title.lower()))
@@ -155,6 +286,33 @@ def helper_argv(job):
     return ENV + argv
 
 
+def deb_fields(path):
+    """(package, version) as written inside a .deb, or ("", "")."""
+    try:
+        r = subprocess.run(["dpkg-deb", "-f", path, "Package", "Version"],
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    got = {}
+    for line in r.stdout.splitlines():
+        key, _, value = line.partition(":")
+        got[key.strip().lower()] = value.strip()
+    return got.get("package", ""), got.get("version", "")
+
+
+def explain(reason):
+    """A Store or dpkg message, with what to do about it when that is known."""
+    low = reason.lower()
+    if "app not found" in low:
+        return ("Not on the Store's current server. In the Store's settings "
+                "pick Default, sync, then retry.")
+    if "catalog is still loading" in low or "registry offline" in low:
+        return "The Store could not load its catalog. Check Wi-Fi, open the Store once, retry."
+    if "a password is required" in low or "sudo:" in low:
+        return NEEDS_SUDO
+    return reason
+
+
 def upgrade_one(u, note=lambda msg: None):
     """Upgrade one app through the Store's own transaction. None on success, else an error."""
     r = subprocess.run([STORE_BIN, "--prepare-package", "upgrade", u.uuid],
@@ -164,13 +322,21 @@ def upgrade_one(u, note=lambda msg: None):
         if line.startswith("PACKAGE_JOB\t"):
             job = line.split("\t")[1:]
     if r.returncode != 0 or not job:
-        return "prepare: " + (_last_line(r.stdout + r.stderr) or "failed")
+        return explain("prepare: " + (_last_line(r.stdout + r.stderr) or "failed"))
     tx = job[4] if len(job) > 4 else ""
-    # Guard against a stale Store catalog handing back the version already installed.
-    want = "_%s_" % str(u.new).split(":")[-1]
-    if want not in os.path.basename(job[1] if len(job) > 1 else ""):
+    # Check the package the Store handed over by what is written inside it, not by
+    # its file name: it must be this app, and newer than what is installed. (The
+    # Store's helper verifies the download's checksum itself, next.)
+    deb = job[1] if len(job) > 1 else ""
+    package, version = deb_fields(deb)
+    have = dpkg_versions([u.package]).get(u.package, u.have)
+    if package and package != u.package:
         repair_pending()
-        return "Store catalog is behind the registry; try again shortly"
+        return "The Store offered a different package (%s); nothing was changed" % package
+    if version and not newer(version, have):
+        repair_pending()
+        return ("The Store offered version %s, which is not newer than the installed %s; "
+                "try again shortly" % (version, have))
     # The helper runs as root: verifies the .deb, resolves dependencies,
     # installs it and records completion in the pending transaction.
     proc = subprocess.Popen(helper_argv(job), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -191,23 +357,22 @@ def upgrade_one(u, note=lambda msg: None):
     if store_busy():
         repair_pending()
     if rc != 0:
-        return "install: " + (tail[:100] or "failed")
-    return "finalize: " + (_last_line(fin.stdout + fin.stderr) or "failed")
+        return explain("install: " + (tail[:100] or "failed"))
+    return explain("finalize: " + (_last_line(fin.stdout + fin.stderr) or "failed"))
 
 
 def run_updates(ups, on_change=lambda u: None):
     """Upgrade each item in order, reporting status changes. Returns failures."""
-    sync_catalog()
     failed = []
     for u in ups:
-        u.status = "working"
+        u.status, u.error = "working", ""
         on_change(u)
         try:
             u.error = upgrade_one(u, note=lambda m, u=u: (setattr(u, "error", m), on_change(u))) or ""
         except subprocess.TimeoutExpired:
             u.error = "timed out"
         except Exception as e:  # keep going; one bad package must not stop the rest
-            u.error = str(e)[:120]
+            u.error = str(e)[:160]
         u.status = "failed" if u.error else "done"
         on_change(u)
         if u.error:
@@ -215,12 +380,185 @@ def run_updates(ups, on_change=lambda u: None):
     return failed
 
 
+# ---- an install that was cut short --------------------------------------------
+
+def package_work_running():
+    """True while dpkg or apt is busy: somebody else's install is not ours to finish."""
+    for name in ("dpkg", "apt", "apt-get"):
+        try:
+            if subprocess.run(["pgrep", "-x", name], capture_output=True, timeout=10).returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+def cut_short(listing=None):
+    """Packages dpkg left unpacked or half configured (an install that was interrupted)."""
+    if listing is None:
+        try:
+            listing = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Abbrev}\\t${Package}\\n"],
+                                     capture_output=True, text=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+    names = []
+    for line in listing.splitlines():
+        state, _, name = line.partition("\t")
+        if len(state) >= 2 and state[1] in ("U", "F") and name.strip():
+            names.append(name.strip())
+    return names
+
+
+def heal():
+    """Finish a package an interrupted install left half set up, then let the Store
+    reconcile its record. True when nothing is left unfinished."""
+    if worker_running() or package_work_running():
+        return not store_busy()
+    names = cut_short()
+    if names and can_sudo():
+        try:
+            subprocess.run(ENV + ["dpkg", "--configure"] + names, capture_output=True, timeout=900)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if store_busy():
+        repair_pending()
+    return not store_busy()
+
+
+# ---- the worker: installs, in a unit of its own --------------------------------
+
+def worker_running():
+    """True while a 0Hero worker holds its lock."""
+    try:
+        with open(WORKER_LOCK, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def start_worker(ups):
+    """Start the installs for `ups` and return the path of the status file to follow.
+
+    The worker is handed to systemd so that it does not die with the launcher (or
+    the terminal) it was started from. Without systemd it runs as a plain
+    detached process.
+    """
+    os.makedirs(WORK, exist_ok=True)
+    stamp = "%d-%d" % (time.time(), os.getpid())
+    job, status = os.path.join(WORK, "job-%s.json" % stamp), os.path.join(WORK, "status-%s.jsonl" % stamp)
+    for old in glob.glob(os.path.join(WORK, "job-*.json")) + glob.glob(os.path.join(WORK, "status-*.jsonl")):
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    with open(job, "w") as f:
+        json.dump([[u.uuid, u.title, u.package, u.have, u.new] for u in ups], f)
+    open(status, "w").close()
+    command = [sys.executable or "python3", os.path.abspath(__file__), "--worker", job, status]
+    runner = shutil.which("systemd-run")
+    if runner and os.environ.get("XDG_RUNTIME_DIR"):
+        extra = ["--setenv=%s=%s" % (k, os.environ[k]) for k in
+                 ("M5APPSTORE_STATE_DIR", "ZEROHERO_STATE_DIR", "XDG_CACHE_HOME") if os.environ.get(k)]
+        try:
+            r = subprocess.run([runner, "--user", "--quiet", "--collect"] + extra + command,
+                               capture_output=True, timeout=20)
+            if r.returncode == 0:
+                return status
+        except (OSError, subprocess.SubprocessError):
+            pass
+    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return status
+
+
+def worker(job, status):
+    """Run the installs listed in `job`, writing one JSON line per change to `status`."""
+    os.makedirs(WORK, exist_ok=True)
+    lock = open(WORKER_LOCK, "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        with open(status, "a") as out:
+            out.write(json.dumps({"end": True, "error": "Another 0Hero update is still running"}) + "\n")
+        return 5
+    with open(job) as f:
+        ups = [Update(*row[:5]) for row in json.load(f)]
+
+    def tell(u):
+        with open(status, "a") as out:
+            out.write(json.dumps({"i": ups.index(u), "status": u.status, "error": u.error}) + "\n")
+
+    try:
+        failed = run_updates(ups, tell)
+    finally:
+        with open(status, "a") as out:
+            out.write(json.dumps({"end": True}) + "\n")
+    return 1 if failed else 0
+
+
+def follow(status, ups, on_change=lambda u: None, quiet_limit=2400):
+    """Mirror the worker's progress onto `ups` until it finishes. Returns failures."""
+    seen, quiet, finished = 0, 0.0, False
+    while not finished:
+        try:
+            with open(status) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            lines = []
+        for line in lines[seen:]:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                break               # a line still being written; read it next time round
+            seen += 1
+            quiet = 0.0
+            if event.get("end"):
+                finished = True
+                if event.get("error"):
+                    for u in ups:
+                        if u.status in ("waiting", "working"):
+                            u.status, u.error = "failed", event["error"]
+                            on_change(u)
+                break
+            i = event.get("i", -1)
+            if 0 <= i < len(ups):
+                ups[i].status, ups[i].error = event.get("status", "working"), event.get("error", "")
+                on_change(ups[i])
+        if finished:
+            break
+        time.sleep(0.4)
+        quiet += 0.4
+        if quiet > 15 and not worker_running():      # the worker is gone and said nothing more
+            break
+        if quiet > quiet_limit:
+            break
+    for u in ups:
+        if u.status in ("waiting", "working"):
+            u.status, u.error = "failed", "The update stopped before it finished"
+            on_change(u)
+    return [u for u in ups if u.status == "failed"]
+
+
+def apply_updates(ups, on_change=lambda u: None):
+    """Install `ups` in the background worker and report progress here."""
+    return follow(start_worker(ups), ups, on_change)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if "--version" in argv:
         print("0Hero " + VERSION)
         return 0
-    if store_busy() and not repair_pending():
+    if "--worker" in argv:
+        i = argv.index("--worker")
+        return worker(argv[i + 1], argv[i + 2])
+    if worker_running():
+        print("0Hero is still finishing an update in the background. Try again in a minute.")
+        return 5
+    if not heal():
         print("The Store has an unfinished transaction it could not reconcile.")
         print("Open the Store once, then run 0Hero again.")
         return 3
@@ -239,20 +577,27 @@ def main(argv=None):
         print("\nRun 'zerohero --apply' to install them.")
         return 0
     if not can_sudo():
-        print("\n0Hero needs passwordless sudo (the default CardputerZero user has it).")
+        print("\n" + NEEDS_SUDO)
         return 4
 
+    shown = {}
+
     def show(u):
-        if u.status == "working" and not u.error:
+        key = (u.status, u.error)
+        if shown.get(u.uuid) == key:
+            return
+        first = u.uuid not in shown
+        shown[u.uuid] = key
+        if first:
             print("\n%s %s -> %s" % (u.title, u.have, u.new), flush=True)
-        elif u.status == "working":
+        if u.status == "working" and u.error:
             print("  " + u.error, flush=True)
         elif u.status == "done":
             print("  updated", flush=True)
         elif u.status == "failed":
             print("  FAILED: " + u.error, flush=True)
 
-    failed = run_updates(ups, show)
+    failed = apply_updates(ups, show)
     print("\nDone: %d updated, %d failed%s" % (
         len(ups) - len(failed), len(failed),
         (": " + ", ".join(u.title for u in failed)) if failed else ""))

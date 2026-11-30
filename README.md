@@ -51,3 +51,42 @@ Then publish it with the CardputerZero AppBuilder: `czdev login`, then `czdev pu
 ## License
 
 MIT © 2026 Irak4t0n
+
+## What 1.0.1 changed
+
+- **Shows why an update failed.** The finished screen gives the reason for each
+  failed app (move with the arrows), and says what to do when that is known.
+- **Works on any Store server.** The list of apps is read from the catalog the
+  Store itself is using (Auto, Default or CN), so ids always match. 1.0.0 read
+  the default registry only and got "app not found" on some devices.
+- **Trusts no file names.** Installed versions come from dpkg, versions are
+  compared the way dpkg compares them (`0.1.0-rev11` is newer than
+  `0.1.0-rev10`), and a downloaded package is checked by the name and version
+  written inside it. 1.0.0 could never update an app whose file name spelled
+  its version differently (`0.0.2~dev0` in the catalog, `0.0.2.dev0` in the
+  file name).
+- **Survives a launcher restart.** Some packages restart the launcher from
+  their install script, which used to kill the update half way through. The
+  installs now run in a unit of their own.
+- **Repairs an interrupted install.** At start, a package that was left half
+  set up is finished and the Store's record of it is cleared.
+
+## sudo
+
+0Hero installs packages through the Store's helper, which needs `sudo` without
+a password. The default CardputerZero user has that. An account you created or
+renamed yourself may not, and 0Hero will say so.
+
+To allow it for your account (this lets any program running as you make system
+changes without your password, which is how the device ships):
+
+    sudo visudo -f /etc/sudoers.d/010_$USER-nopasswd
+
+Type this one line, replacing `yourname` with your user name, then save
+(Ctrl+O, Enter, Ctrl+X in nano):
+
+    yourname ALL=(ALL) NOPASSWD: ALL
+
+`visudo` checks the line before saving. If it complains, press `e` to edit
+again; do not force it to save. Check with `sudo -n true`: it should print
+nothing.

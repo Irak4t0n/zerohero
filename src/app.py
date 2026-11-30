@@ -125,7 +125,11 @@ class App:
         threading.Thread(target=self._check, daemon=True).start()
 
     def _check(self):
-        if core.store_busy() and not core.repair_pending():
+        if core.worker_running():
+            self.screen = 'error'
+            self.message = '0Hero is still finishing an update in the background. Try again in a minute.'
+            return
+        if not core.heal():
             self.screen = 'error'
             self.message = 'The Store has an unfinished transaction. Open the Store once, then retry.'
             return
@@ -133,7 +137,7 @@ class App:
             ups = core.find_updates()
         except Exception:
             self.screen = 'error'
-            self.message = 'Could not reach the app registry. Check Wi-Fi and retry.'
+            self.message = 'Could not read the app catalog. Check Wi-Fi and retry.'
             return
         self.updates = ups
         self.screen = 'list' if ups else 'none'
@@ -141,7 +145,7 @@ class App:
     def start(self):
         if not core.can_sudo():
             self.screen = 'error'
-            self.message = 'Updating needs passwordless sudo (the default CardputerZero user has it).'
+            self.message = core.NEEDS_SUDO
             return
         self.screen = 'running'
         threading.Thread(target=self._run, daemon=True).start()
@@ -151,9 +155,20 @@ class App:
             if u.status == 'working':
                 i = self.updates.index(u)
                 self.selected = i
-                self.top = max(min(self.top, i), i - VISIBLE + 1)
-        core.run_updates(self.updates, changed)
+                self.top = max(min(self.top, i), i - self.visible('running') + 1)
+        core.apply_updates(self.updates, changed)
+        # Land on the first app that failed, so its reason is on screen straight away.
+        bad = [i for i, u in enumerate(self.updates) if u.status == 'failed']
+        self.selected = bad[0] if bad else 0
+        self.top = max(min(self.top, self.selected), self.selected - self.visible('done') + 1)
         self.screen = 'done'
+
+    def visible(self, screen=None):
+        """Rows that fit: the finished screen gives two lines to the failure reason."""
+        screen = screen or self.screen
+        if screen == 'done' and any(u.status == 'failed' for u in self.updates):
+            return VISIBLE - 2
+        return VISIBLE
 
     # ---- drawing ----
     def header(self, d, right, right_color=MUTED):
@@ -167,9 +182,10 @@ class App:
 
     def rows(self, d):
         y = 34
-        for i in range(self.top, min(len(self.updates), self.top + VISIBLE)):
+        visible = self.visible()
+        for i in range(self.top, min(len(self.updates), self.top + visible)):
             u = self.updates[i]
-            if self.screen == 'list' and i == self.selected:
+            if self.screen in ('list', 'done') and i == self.selected and (self.screen == 'list' or visible < VISIBLE):
                 d.rectangle((0, y - 1, W, y + 20), fill=ROW)
             icon, color = {'waiting': ('·', FAINT), 'working': ('›', YELLOW),
                            'done': ('✓', GREEN), 'failed': ('✗', RED)}[u.status]
@@ -184,9 +200,9 @@ class App:
             d.text((x, y + 2), fit(d, u.title, self.font, W - x - vw - 18), font=self.font, fill=FG)
             d.text((W - 8 - vw, y + 4), fit(d, ver, self.small, 150), font=self.small, fill=vcol)
             y += 21
-        if len(self.updates) > VISIBLE:  # scroll hint
-            bar = int((H - 56) * VISIBLE / len(self.updates))
-            pos = 32 + int((H - 56 - bar) * self.top / max(1, len(self.updates) - VISIBLE))
+        if len(self.updates) > visible:  # scroll hint
+            bar = int((H - 56) * visible / len(self.updates))
+            pos = 32 + int((H - 56 - bar) * self.top / max(1, len(self.updates) - visible))
             d.rectangle((W - 3, pos, W - 1, pos + bar), fill=RULE)
 
     def center(self, d, lines):
@@ -237,7 +253,17 @@ class App:
             self.header(d, '%d updated%s' % (n - bad, (', %d failed' % bad) if bad else ''),
                         RED if bad else GREEN)
             self.rows(d)
-            self.footer(d, '↑↓ scroll   R check again   Esc exit')
+            if bad:   # why the selected app failed, in full
+                u = self.updates[min(self.selected, n - 1)]
+                d.line((0, H - 54, W, H - 54), fill=RULE)
+                reason = (u.error or 'failed') if u.status == 'failed' else 'Updated to %s' % u.new
+                lines = self.wrap(d, reason, self.small, W - 20)
+                if len(lines) > 2:
+                    lines = lines[:2]
+                    lines[1] = fit(d, lines[1] + ' …', self.small, W - 20)
+                for k, line in enumerate(lines):
+                    d.text((10, H - 51 + k * 14), line, font=self.small, fill=RED if u.status == 'failed' else MUTED)
+            self.footer(d, ('↑↓ see why   ' if bad else '↑↓ scroll   ') + 'R check again   Esc exit')
         else:  # error
             self.header(d, 'needs attention', RED)
             y = 44
@@ -264,7 +290,7 @@ class App:
             self.selected = max(0, self.selected - 1)
         elif code in (108, 31, 52) and self.updates:  # Down, S, .
             self.selected = min(len(self.updates) - 1, self.selected + 1)
-        self.top = max(min(self.top, self.selected), self.selected - VISIBLE + 1)
+        self.top = max(min(self.top, self.selected), self.selected - self.visible() + 1)
 
 
 def run():
@@ -306,7 +332,9 @@ def demo(screen):
         for i, u in enumerate(app.updates):
             u.status = 'done' if (screen == 'done' or i < 2) else ('working' if i == 2 else 'waiting')
         if screen == 'done':
-            app.updates[4].status, app.updates[4].error = 'failed', 'install failed'
+            app.updates[4].status = 'failed'
+            app.updates[4].error = core.explain('prepare: ERROR app not found: 0000')
+            app.selected, app.top = 4, 2
     app.screen = screen
     return app
 
