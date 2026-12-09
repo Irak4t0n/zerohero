@@ -192,6 +192,172 @@ check("worker recorded both apps", [(e["i"], e["status"]) for e in events if "i"
       [(0, "done"), (1, "failed")])
 check("the lock is free again", core.worker_running(), False)
 
+# --- an account where sudo asks for a password ---------------------------------
+# A stand-in sudo that behaves as the real one does with no terminal: it checks a
+# password given on standard input, then remembers it for the process that started
+# it (and for no other) until told to forget.
+import subprocess  # noqa: E402
+fake_bin, sudo_state, runtime = (os.path.join(work, d) for d in ("fake-bin", "sudo-state", "runtime"))
+for d in (fake_bin, sudo_state, runtime):
+    os.makedirs(d)
+with open(os.path.join(fake_bin, "sudo"), "w") as out:
+    out.write("""#!%s
+import os, sys
+state = os.environ["FAKE_SUDO_DIR"]
+ticket = os.path.join(state, "ticket-%%d" %% os.getppid())
+args = sys.argv[1:]
+with open(os.path.join(state, "calls"), "a") as calls:
+    calls.write(" ".join(args) + "\\n")
+mode = open(os.path.join(state, "mode")).read().strip()
+if args[:1] == ["-k"]:
+    if os.path.exists(ticket): os.unlink(ticket)
+    sys.exit(0)
+if "-S" in args and "-v" in args:
+    if mode == "refused":
+        sys.exit("Sorry, user tester may not run sudo on this host.")
+    if sys.stdin.readline().rstrip("\\n") != open(os.path.join(state, "password")).read():
+        sys.exit("sudo: 1 incorrect password attempt")
+    if mode != "every time": open(ticket, "w").close()
+    sys.exit(0)
+if args[:1] == ["-n"]:
+    if not os.path.exists(ticket):
+        sys.exit("sudo: a password is required")
+    if args[1:] in (["-v"], ["true"]): sys.exit(0)
+    os.execvp(args[1], args[1:])
+sys.exit(2)
+""" % sys.executable)
+os.chmod(os.path.join(fake_bin, "sudo"), 0o755)
+
+
+def sudo_is(mode, password="s3cret pass"):
+    for name, value in (("mode", mode), ("password", password)):
+        with open(os.path.join(sudo_state, name), "w") as out:
+            out.write(value)
+    for name in os.listdir(sudo_state):
+        if name.startswith("ticket-") or name == "calls":
+            os.remove(os.path.join(sudo_state, name))
+
+
+def sudo_calls():
+    try:
+        return open(os.path.join(sudo_state, "calls")).read().splitlines()
+    except OSError:
+        return []
+
+
+real_path = os.environ["PATH"]
+os.environ.update(PATH=fake_bin + os.pathsep + real_path, FAKE_SUDO_DIR=sudo_state, XDG_RUNTIME_DIR=runtime)
+sudo_is("password")
+check("sudo asks: it will not run a command as it is", core.can_sudo(), False)
+check("a wrong password is said to be wrong", (core.authenticate("nope"), core.can_sudo()), ("wrong", False))
+check("the right one is taken, and sudo then runs commands for this process", (core.authenticate("s3cret pass"), core.can_sudo()), ("", True))
+check("where sudo is not asking, a password is not checked again", (core.authenticate("anything"), len([c for c in sudo_calls() if "-S" in c])), ("", 2))
+core.forget_sudo()
+check("and it is forgotten when told to", core.can_sudo(), False)
+sudo_is("refused")
+check("an account that may not use sudo at all", core.authenticate("s3cret pass"), "refused")
+sudo_is("every time")
+check("a sudo set to ask every single time", core.authenticate("s3cret pass"), "again")
+
+# The password reaches the worker through a named pipe, and nothing else.
+pipe = os.path.join(runtime, "zerohero-auth-test")
+os.mkfifo(pipe, 0o600)
+os.environ["ZEROHERO_AUTH"] = pipe
+sender = threading.Thread(target=core.send_secret, args=(pipe, "p\u00e4ss w\u00f6rd"))
+sender.start()
+check("a password handed over arrives whole", core.receive_secret(), "p\u00e4ss w\u00f6rd")
+sender.join()
+check("and the pipe is gone afterwards", (os.path.exists(pipe), "ZEROHERO_AUTH" in os.environ), (False, False))
+plain = os.path.join(runtime, "zerohero-auth-file")
+with open(plain, "w") as out:
+    out.write("from a file\n")
+os.environ["ZEROHERO_AUTH"] = plain
+check("only a pipe is read, never a file somebody left there", core.receive_secret(), None)
+os.remove(plain)
+elsewhere = os.path.join(work, "zerohero-auth-elsewhere")
+os.mkfifo(elsewhere, 0o600)
+os.environ["ZEROHERO_AUTH"] = elsewhere
+check("and only in the user's runtime folder", core.receive_secret(), None)
+os.remove(elsewhere)
+
+
+def run_worker(password):
+    """The worker as started for an account that asks; its exit code and last status line."""
+    pipe = os.path.join(runtime, "zerohero-auth-worker")
+    os.mkfifo(pipe, 0o600)
+    os.environ["ZEROHERO_AUTH"] = pipe
+    open(status, "w").close()
+    sender = threading.Thread(target=core.send_secret, args=(pipe, password))
+    sender.start()
+    code = core.worker(job, status)
+    sender.join()
+    return code, [json.loads(line) for line in open(status)][-1], core.can_sudo(), os.listdir(runtime)
+
+
+ran = []
+core.upgrade_one = lambda u, note=lambda m: None: ran.append((u.uuid, core.can_sudo())) and None
+sudo_is("password")
+check("the worker with a wrong password installs nothing and says why",
+      (run_worker("nope"), ran), ((4, {"end": True, "error": "Wrong password"}, False, []), []))
+check("with the right one it installs, with sudo answering, and forgets it afterwards",
+      (run_worker("s3cret pass"), ran), ((0, {"end": True}, False, []), [("a", True), ("b", True)]))
+check("the password was on no command line", [c for c in sudo_calls() if "s3cret" in c], [])
+check("sudo was told to forget last", [c for c in sudo_calls() if c != "-n true"][-1], "-k")
+core.SECRET_WAIT = 0.3
+pipe = os.path.join(runtime, "zerohero-auth-none")
+os.mkfifo(pipe, 0o600)
+os.environ["ZEROHERO_AUTH"] = pipe
+open(status, "w").close()
+check("a password that never arrives is reported, not waited for for ever",
+      (core.worker(job, status), [json.loads(line) for line in open(status)][-1]),
+      (4, {"end": True, "error": "The password did not reach the updater"}))
+core.SECRET_WAIT = 30
+os.environ["PATH"] = real_path
+
+# --- the system's language setting does not change what is read ----------------
+with open(os.path.join(cache, "cardputerzero-appstore", "registry-utf8.json"), "w", encoding="utf-8") as out:
+    json.dump({"full": {"apps": [{"uuid": "u-kana", "title": "\u304b\u306a Reader", "version": "1.0",
+                                  "description": "\u6f22\u5b57\u3068\u304b\u306a caf\u00e9",
+                                  "download": {"package": "kana"}}]}}, out, ensure_ascii=False)
+os.utime(os.path.join(cache, "cardputerzero-appstore", "registry-utf8.json"))
+
+
+def titles_under(charmap, language):
+    """The catalog's titles as read on a system set to that encoding; None when this
+    machine cannot make such a setting to test with."""
+    locales = os.path.join(work, "locales")
+    os.makedirs(locales, exist_ok=True)
+    name = "%s.%s" % (language, charmap)
+    try:
+        subprocess.run(["localedef", "-i", language, "-f", charmap, os.path.join(locales, name)],
+                       capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not os.path.isdir(os.path.join(locales, name)):
+        return None
+    environment = dict(os.environ, LOCPATH=locales, LC_ALL=name, LANG=name, PYTHONIOENCODING="utf-8")
+    environment.pop("PYTHONUTF8", None)
+    code = ("import locale, sys; sys.path.insert(0, %r); import zerohero_core as c; "
+            "print(locale.getpreferredencoding(False)); print(repr([a.get('title') for a in (c.store_catalog() or [])]))"
+            % os.path.join(HERE, "..", "src"))
+    run = subprocess.run([sys.executable, "-c", code], env=environment, capture_output=True, timeout=60)
+    lines = run.stdout.decode("utf-8", "replace").splitlines()
+    if len(lines) < 2 or lines[0].lower().replace("-", "") == "utf8":
+        return None
+    return lines[1]
+
+
+tried = 0
+for charmap, language in (("EUC-JP", "ja_JP"), ("BIG5", "zh_TW"), ("GB2312", "zh_CN"), ("EUC-KR", "ko_KR"),
+                          ("GB18030", "zh_CN")):
+    got = titles_under(charmap, language)
+    if got is None:
+        continue
+    tried += 1
+    check("the Store's catalog is read on a system set to %s" % charmap, got, repr(["\u304b\u306a Reader"]))
+if not tried:
+    print("core: note: no other system encoding could be set up here, so that part was not tested")
+
 if fails:
     print("core: %d of %d checks FAILED" % (fails, checks))
     sys.exit(1)

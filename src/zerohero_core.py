@@ -22,22 +22,31 @@ The install work runs in a systemd unit of its own: some packages restart the
 launcher from their install script, and an updater running underneath the
 launcher would be killed half way through.
 
+On an account where sudo asks for a password, `zerohero --apply` asks for it in
+the terminal and hands it to the worker through a named pipe; it is never put
+on a command line, in a file or in the environment. sudo remembers a checked
+password for the one process that asked (the worker) and is told to forget it
+when the work ends.
+
 CLI:
   zerohero            list available updates
   zerohero --apply    install all available updates
 """
 import fcntl
+import getpass
 import glob
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 REGISTRY = "https://cardputerzero.github.io/generated/registry.json"
 STORE_BIN = "/usr/share/APPLaunch/bin/M5CardputerZero-AppStore"
 STATE = os.environ.get("M5APPSTORE_STATE_DIR",
@@ -49,10 +58,15 @@ WORK = os.environ.get("ZEROHERO_STATE_DIR") or os.path.expanduser("~/.config/zer
 WORKER_LOCK = os.path.join(WORK, "worker.lock")
 SELF_PACKAGE = "zerohero"
 
-NEEDS_SUDO = ("sudo asks for a password on this account and 0Hero needs it not to. "
-              "How: github.com/Irak4t0n/zerohero#sudo")
+NEEDS_SUDO = ("sudo asks for a password on this account. Run 'zerohero --apply' in a terminal to "
+              "type it, or update from Ground0's home screen. More: github.com/Irak4t0n/zerohero#sudo")
 
 ENV = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive"]
+
+# Every file and program read here speaks UTF-8, whatever language the system is
+# set to. Python would otherwise go by the system's encoding, and on one set to
+# EUC-JP, Big5, GB2312, EUC-KR or GB18030 the Store's catalog could not be read.
+TEXT = {"encoding": "utf-8", "errors": "replace"}
 
 
 class Update:
@@ -97,7 +111,7 @@ def dpkg_versions(packages):
         return {}
     try:
         r = subprocess.run(["dpkg-query", "-W", "-f=${Package}\\t${Version}\\t${db:Status-Abbrev}\\n"] + packages,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, **TEXT, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return {}
     found = {}
@@ -116,7 +130,7 @@ def installed_apps():
     installed now. The version in the recorded file name is only used when dpkg
     does not know the package.
     """
-    with open(os.path.join(STATE, "installed.json")) as f:
+    with open(os.path.join(STATE, "installed.json"), **TEXT) as f:
         inst = json.load(f)
     named = {}
     for uuid, meta in inst.items():
@@ -157,7 +171,7 @@ def _fetch_registry():
 def sync_catalog():
     """Ask the Store to refresh its catalog. True when it says it did."""
     try:
-        r = subprocess.run([STORE_BIN, "--sync"], capture_output=True, text=True, timeout=300)
+        r = subprocess.run([STORE_BIN, "--sync"], capture_output=True, **TEXT, timeout=300)
     except (OSError, subprocess.SubprocessError):
         return False
     return any(line.startswith("SYNC\t1") for line in r.stdout.splitlines())
@@ -173,7 +187,7 @@ def store_catalog():
     files = glob.glob(os.path.join(STORE_CACHE, "registry-*.json"))
     for path in sorted(files, key=os.path.getmtime, reverse=True):
         try:
-            with open(path) as f:
+            with open(path, **TEXT) as f:
                 reg = json.load(f)
         except (OSError, ValueError):
             continue
@@ -230,7 +244,124 @@ def store_busy():
 
 
 def can_sudo():
-    return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    """True when sudo runs a command for this process without asking for a password."""
+    try:
+        return subprocess.run(["sudo", "-n", "true"], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def authenticate(password):
+    """Have sudo check `password`. "" when it now runs commands for this process without
+    asking; else "wrong", "refused" (this account may not use sudo) or "again" (sudo
+    is set to ask every single time).
+
+    With no terminal, sudo remembers a checked password for the process that started
+    it, for a few minutes. The installs are started by this same process, so their
+    "sudo -n" is covered, and no other program's is."""
+    if can_sudo():
+        return ""
+    try:
+        check = subprocess.run(["sudo", "-S", "-p", "", "-v"], input=password + "\n", capture_output=True,
+                               timeout=60, env=dict(os.environ, LC_ALL="C"), **TEXT)
+    except (OSError, subprocess.SubprocessError):
+        return "refused"
+    if check.returncode != 0:
+        said = (check.stderr or "").lower()
+        refused = "may not run sudo" in said or "not in the sudoers" in said or "not allowed" in said
+        return "refused" if refused else "wrong"
+    return "" if can_sudo() else "again"
+
+
+AUTH_PROBLEM = {"wrong": "Wrong password", "refused": "This account may not use sudo",
+                "again": "sudo here asks for the password every time; updates cannot run that way",
+                "none": "The password did not reach the updater"}
+
+
+def forget_sudo():
+    """Drop what sudo remembers for this process."""
+    try:
+        subprocess.run(["sudo", "-k"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def keep_sudo(stop, every=120):
+    """Until `stop` is set, keep sudo's memory of the password from running out during
+    one long install (each use counts as fresh for a few more minutes)."""
+    while not stop.wait(every):
+        try:
+            subprocess.run(["sudo", "-n", "-v"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+SECRET_WAIT = 30          # seconds the two ends of a hand-over wait for each other
+
+
+def secret_folder():
+    """Where the pipe for a password is made: the user's own runtime folder."""
+    return (os.environ.get("XDG_RUNTIME_DIR") or WORK).rstrip("/")
+
+
+def send_secret(path, secret):
+    """Write `secret` into the named pipe at `path` once the other end is reading."""
+    end = time.time() + SECRET_WAIT
+    while time.time() < end:
+        try:
+            pipe = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:             # nobody is reading yet
+            time.sleep(0.05)
+            continue
+        try:
+            os.write(pipe, (secret + "\n").encode("utf-8"))
+        except OSError:
+            return False
+        finally:
+            os.close(pipe)
+        return True
+    return False
+
+
+def receive_secret():
+    """The password handed to this worker, when one is on its way; else None.
+
+    It comes through a named pipe that only this user can open. A pipe keeps
+    nothing, so the password is never stored anywhere."""
+    path = os.environ.pop("ZEROHERO_AUTH", "")
+    if not path or os.path.dirname(path) != secret_folder():
+        return None
+    try:
+        found = os.lstat(path)
+        if not stat.S_ISFIFO(found.st_mode) or found.st_uid != os.getuid():
+            return None
+        pipe = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    data = b""
+    end = time.time() + SECRET_WAIT
+    try:
+        while time.time() < end and len(data) < 1024:
+            try:
+                chunk = os.read(pipe, 1024)
+            except BlockingIOError:
+                chunk = None
+            if chunk:
+                data += chunk
+                if data.endswith(b"\n"):
+                    break
+            elif chunk == b"" and data:
+                break
+            else:
+                time.sleep(0.05)
+    finally:
+        os.close(pipe)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return data.decode("utf-8", "replace").rstrip("\n") if data else None
 
 
 def find_updates(refresh=True):
@@ -256,12 +387,12 @@ def _last_line(text):
 def repair_pending():
     """Let the Store reconcile a leftover transaction against real dpkg state."""
     try:
-        with open(PENDING) as f:
+        with open(PENDING, **TEXT) as f:
             app_id = json.load(f).get("app_id", "")
     except (OSError, ValueError):
         app_id = ""
     subprocess.run([STORE_BIN, "--repair-package-transaction", app_id],
-                   capture_output=True, text=True, timeout=600)
+                   capture_output=True, **TEXT, timeout=600)
     return not store_busy()
 
 
@@ -290,7 +421,7 @@ def deb_fields(path):
     """(package, version) as written inside a .deb, or ("", "")."""
     try:
         r = subprocess.run(["dpkg-deb", "-f", path, "Package", "Version"],
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, **TEXT, timeout=120)
     except (OSError, subprocess.SubprocessError):
         return "", ""
     got = {}
@@ -316,7 +447,7 @@ def explain(reason):
 def upgrade_one(u, note=lambda msg: None):
     """Upgrade one app through the Store's own transaction. None on success, else an error."""
     r = subprocess.run([STORE_BIN, "--prepare-package", "upgrade", u.uuid],
-                       capture_output=True, text=True, timeout=900)
+                       capture_output=True, **TEXT, timeout=900)
     job = None
     for line in r.stdout.splitlines():
         if line.startswith("PACKAGE_JOB\t"):
@@ -340,7 +471,7 @@ def upgrade_one(u, note=lambda msg: None):
     # The helper runs as root: verifies the .deb, resolves dependencies,
     # installs it and records completion in the pending transaction.
     proc = subprocess.Popen(helper_argv(job), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True)
+                            **TEXT)
     tail = ""
     for line in proc.stdout:
         if line.startswith("PROGRESS\t"):
@@ -351,7 +482,7 @@ def upgrade_one(u, note=lambda msg: None):
             tail = line.strip()
     rc = proc.wait(timeout=1800)
     fin = subprocess.run([STORE_BIN, "--finalize-package", "upgrade", u.uuid, tx],
-                         capture_output=True, text=True, timeout=300)
+                         capture_output=True, **TEXT, timeout=300)
     if fin.returncode == 0:
         return None
     if store_busy():
@@ -398,7 +529,7 @@ def cut_short(listing=None):
     if listing is None:
         try:
             listing = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Abbrev}\\t${Package}\\n"],
-                                     capture_output=True, text=True, timeout=60).stdout
+                                     capture_output=True, **TEXT, timeout=60).stdout
         except (OSError, subprocess.SubprocessError):
             return []
     names = []
@@ -439,12 +570,13 @@ def worker_running():
     return False
 
 
-def start_worker(ups):
+def start_worker(ups, password=None):
     """Start the installs for `ups` and return the path of the status file to follow.
 
     The worker is handed to systemd so that it does not die with the launcher (or
     the terminal) it was started from. Without systemd it runs as a plain
-    detached process.
+    detached process. `password` (for an account where sudo asks) goes to it
+    through a named pipe.
     """
     os.makedirs(WORK, exist_ok=True)
     stamp = "%d-%d" % (time.time(), os.getpid())
@@ -454,23 +586,43 @@ def start_worker(ups):
             os.remove(old)
         except OSError:
             pass
-    with open(job, "w") as f:
+    with open(job, "w", **TEXT) as f:
         json.dump([[u.uuid, u.title, u.package, u.have, u.new] for u in ups], f)
     open(status, "w").close()
     command = [sys.executable or "python3", os.path.abspath(__file__), "--worker", job, status]
-    runner = shutil.which("systemd-run")
-    if runner and os.environ.get("XDG_RUNTIME_DIR"):
-        extra = ["--setenv=%s=%s" % (k, os.environ[k]) for k in
-                 ("M5APPSTORE_STATE_DIR", "ZEROHERO_STATE_DIR", "XDG_CACHE_HOME") if os.environ.get(k)]
+    pipe, environment = None, dict(os.environ)
+    if password is not None:
+        pipe = os.path.join(secret_folder(), "zerohero-auth-%s" % stamp)
         try:
-            r = subprocess.run([runner, "--user", "--quiet", "--collect"] + extra + command,
-                               capture_output=True, timeout=20)
-            if r.returncode == 0:
-                return status
-        except (OSError, subprocess.SubprocessError):
-            pass
-    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+            if os.path.lexists(pipe):
+                os.unlink(pipe)
+            os.mkfifo(pipe, 0o600)
+            environment["ZEROHERO_AUTH"] = pipe
+        except OSError:
+            pipe = None             # the worker then reports that it got no password
+    try:
+        started = False
+        runner = shutil.which("systemd-run")
+        if runner and os.environ.get("XDG_RUNTIME_DIR"):
+            extra = ["--setenv=%s=%s" % (k, environment[k]) for k in
+                     ("M5APPSTORE_STATE_DIR", "ZEROHERO_STATE_DIR", "XDG_CACHE_HOME", "ZEROHERO_AUTH")
+                     if environment.get(k)]
+            try:
+                started = subprocess.run([runner, "--user", "--quiet", "--collect"] + extra + command,
+                                         capture_output=True, timeout=20).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if not started:
+            subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        if pipe:
+            send_secret(pipe, password)
+    finally:
+        if pipe:
+            try:
+                os.unlink(pipe)
+            except OSError:
+                pass
     return status
 
 
@@ -481,21 +633,34 @@ def worker(job, status):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        with open(status, "a") as out:
+        with open(status, "a", **TEXT) as out:
             out.write(json.dumps({"end": True, "error": "Another 0Hero update is still running"}) + "\n")
         return 5
-    with open(job) as f:
+    with open(job, **TEXT) as f:
         ups = [Update(*row[:5]) for row in json.load(f)]
 
     def tell(u):
-        with open(status, "a") as out:
+        with open(status, "a", **TEXT) as out:
             out.write(json.dumps({"i": ups.index(u), "status": u.status, "error": u.error}) + "\n")
 
+    expected = "ZEROHERO_AUTH" in os.environ
+    password = receive_secret()
+    stop = threading.Event()
+    end = {"end": True}
     try:
+        if expected:
+            problem = authenticate(password) if password is not None else "none"
+            if problem:
+                end["error"] = AUTH_PROBLEM[problem]
+                return 4
+            threading.Thread(target=keep_sudo, args=(stop,), daemon=True).start()
         failed = run_updates(ups, tell)
     finally:
-        with open(status, "a") as out:
-            out.write(json.dumps({"end": True}) + "\n")
+        stop.set()
+        if expected:
+            forget_sudo()
+        with open(status, "a", **TEXT) as out:
+            out.write(json.dumps(end) + "\n")
     return 1 if failed else 0
 
 
@@ -504,7 +669,7 @@ def follow(status, ups, on_change=lambda u: None, quiet_limit=2400):
     seen, quiet, finished = 0, 0.0, False
     while not finished:
         try:
-            with open(status) as f:
+            with open(status, **TEXT) as f:
                 lines = f.read().splitlines()
         except OSError:
             lines = []
@@ -542,9 +707,30 @@ def follow(status, ups, on_change=lambda u: None, quiet_limit=2400):
     return [u for u in ups if u.status == "failed"]
 
 
-def apply_updates(ups, on_change=lambda u: None):
+def apply_updates(ups, on_change=lambda u: None, password=None):
     """Install `ups` in the background worker and report progress here."""
-    return follow(start_worker(ups), ups, on_change)
+    return follow(start_worker(ups, password), ups, on_change)
+
+
+def ask_password(tries=3):
+    """The user's password, typed at the terminal and checked by sudo; None if there
+    is no terminal, it was wrong each time, or this account may not use sudo."""
+    if not sys.stdin.isatty():
+        return None
+    for _ in range(tries):
+        try:
+            password = getpass.getpass("sudo password for %s: " % getpass.getuser())
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        problem = authenticate(password)
+        forget_sudo()               # the worker does its own check; nothing is kept here
+        if not problem:
+            return password
+        print(AUTH_PROBLEM[problem] + ("." if problem != "wrong" else ". Try again."))
+        if problem != "wrong":
+            return None
+    return None
 
 
 def main(argv=None):
@@ -576,9 +762,13 @@ def main(argv=None):
     if "--apply" not in argv:
         print("\nRun 'zerohero --apply' to install them.")
         return 0
+    password = None
     if not can_sudo():
-        print("\n" + NEEDS_SUDO)
-        return 4
+        print()
+        password = ask_password()
+        if password is None:
+            print(NEEDS_SUDO)
+            return 4
 
     shown = {}
 
@@ -597,7 +787,7 @@ def main(argv=None):
         elif u.status == "failed":
             print("  FAILED: " + u.error, flush=True)
 
-    failed = apply_updates(ups, show)
+    failed = apply_updates(ups, show, password)
     print("\nDone: %d updated, %d failed%s" % (
         len(ups) - len(failed), len(failed),
         (": " + ", ".join(u.title for u in failed)) if failed else ""))

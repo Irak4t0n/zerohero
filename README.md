@@ -38,7 +38,7 @@ If a transaction was left unfinished by a crash or power loss, 0Hero first asks 
 
 - CardputerZero running APPLaunch and the App Store
 - Wi-Fi
-- Passwordless `sudo` for the desktop user (the CardputerZero default). Without it 0Hero shows a clear message instead of updating.
+- `sudo` for the desktop user. The CardputerZero default account has it without a password. On an account where `sudo` asks for one, use `zerohero --apply` in a terminal, which asks for it (see [sudo](#sudo)).
 
 ## Build
 
@@ -51,6 +51,15 @@ Then publish it with the CardputerZero AppBuilder: `czdev login`, then `czdev pu
 ## License
 
 MIT © 2026 Irak4t0n
+
+## What 1.0.2 changed
+
+- **Password accounts.** `zerohero --apply` asks for the `sudo` password where
+  one is needed, instead of stopping (see [sudo](#sudo)).
+- **Systems set to a non-UTF-8 text encoding.** On a system set to EUC-JP,
+  Big5, GB2312, EUC-KR or GB18030, 0Hero could not read the Store's catalog and
+  reported nothing to update. It now reads and writes UTF-8 whatever the system
+  is set to.
 
 ## What 1.0.1 changed
 
@@ -73,11 +82,21 @@ MIT © 2026 Irak4t0n
 
 ## sudo
 
-0Hero installs packages through the Store's helper, which needs `sudo` without
-a password. The default CardputerZero user has that. An account you created or
-renamed yourself may not, and 0Hero will say so.
+0Hero installs packages through the Store's helper, which runs through `sudo`.
+The default CardputerZero user has `sudo` without a password. An account you
+created or renamed yourself may be asked for one.
 
-To allow it for your account (this lets any program running as you make system
+From 1.0.2, `zerohero --apply` in a terminal asks for that password (three
+tries). It is handed to the installing process through a pipe and never written
+to a file, a command line or the environment; `sudo` remembers it for that one
+process and is told to forget it when the updates end. The 0Hero app on the
+screen cannot ask for a password yet and says so; with
+[Ground0](https://github.com/Irak4t0n/Ground0) 0.2.18 or later as the home
+screen, updating from its Updates list asks for the password on the device
+itself.
+
+If you would rather not be asked at all, you can allow `sudo` without a
+password for your account (this lets any program running as you make system
 changes without your password, which is how the device ships):
 
     sudo visudo -f /etc/sudoers.d/010_$USER-nopasswd

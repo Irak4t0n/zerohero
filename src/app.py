@@ -353,7 +353,7 @@ if __name__ == '__main__':
         a.render().save(args.preview)
     else:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        with open(STATE_DIR / 'app.log', 'w', buffering=1) as log:
+        with open(STATE_DIR / 'app.log', 'w', buffering=1, encoding='utf-8', errors='replace') as log:
             sys.stdout = sys.stderr = log
             try:
                 run()
