@@ -46,7 +46,7 @@ import threading
 import time
 import urllib.request
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 REGISTRY = "https://cardputerzero.github.io/generated/registry.json"
 STORE_BIN = "/usr/share/APPLaunch/bin/M5CardputerZero-AppStore"
 STATE = os.environ.get("M5APPSTORE_STATE_DIR",
@@ -513,14 +513,47 @@ def run_updates(ups, on_change=lambda u: None):
 
 # ---- an install that was cut short --------------------------------------------
 
+APT_CHANGES = {"install", "reinstall", "upgrade", "full-upgrade", "dist-upgrade", "remove", "purge",
+               "autoremove", "auto-remove", "autopurge", "build-dep", "satisfy", "source", "dselect-upgrade"}
+APT_PRETENDS = {"-s", "--simulate", "--just-print", "--dry-run", "--recon", "--no-act"}
+
+
+def apt_changes(arguments):
+    """True when this apt command line installs or removes something. A simulation
+    (`apt-get -s upgrade`, which an update checker may run for minutes after every
+    start and after every install) and a listing change nothing and hold no lock."""
+    words = arguments[1:]
+    if APT_PRETENDS.intersection(words) or any(re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*", w) for w in words):
+        return False
+    return bool(APT_CHANGES.intersection(w for w in words if not w.startswith("-")))
+
+
+def command_line(pid):
+    try:
+        with open("/proc/%s/cmdline" % pid, "rb") as source:
+            return [part.decode("utf-8", "replace") for part in source.read().split(b"\0") if part]
+    except OSError:
+        return []           # it has ended
+
+
 def package_work_running():
-    """True while dpkg or apt is busy: somebody else's install is not ours to finish."""
+    """True while dpkg or apt is installing: somebody else's install is not ours to finish.
+
+    Up to 1.0.2 any process called apt-get counted. On a Cardputer Zero with an update
+    checker installed, its simulated upgrade ran for a quarter of an hour after a start;
+    for all that time an install that had been cut short was not finished, and every
+    update ended with "The Store has an unfinished transaction"."""
     for name in ("dpkg", "apt", "apt-get"):
         try:
-            if subprocess.run(["pgrep", "-x", name], capture_output=True, timeout=10).returncode == 0:
-                return True
+            found = subprocess.run(["pgrep", "-x", name], capture_output=True, **TEXT, timeout=10).stdout.split()
         except (OSError, subprocess.SubprocessError):
-            pass
+            continue
+        for pid in found:
+            if name == "dpkg":
+                return True
+            arguments = command_line(pid)
+            if arguments and apt_changes(arguments):
+                return True
     return False
 
 

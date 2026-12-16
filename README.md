@@ -52,6 +52,16 @@ Then publish it with the CardputerZero AppBuilder: `czdev login`, then `czdev pu
 
 MIT © 2026 Irak4t0n
 
+## What 1.0.3 changed
+
+- **An update check is no longer mistaken for an install.** With an update
+  checker installed (one that runs `apt-get -s upgrade` in the background),
+  0Hero took that check for an install in progress. An update that had been
+  interrupted was then not finished, and every later update ended with "The
+  Store has an unfinished transaction" for as long as the check ran, which on a
+  busy Cardputer Zero was a quarter of an hour after each start. Only a real
+  install (dpkg, or apt installing or removing something) now counts.
+
 ## What 1.0.2 changed
 
 - **Password accounts.** `zerohero --apply` asks for the `sudo` password where

@@ -156,6 +156,69 @@ core.subprocess.run, core.subprocess.Popen = real_run, real_popen
 check("half-configured and unpacked are found", core.cut_short("ii \ta\niF \tb\niU \tc\nrc \td\n"), ["b", "c"])
 check("clean system", core.cut_short("ii \ta\n"), [])
 
+# --- an update check is not an install ------------------------------------------
+# An update checker's `apt-get -s upgrade` ran for a quarter of an hour after a start
+# on a Cardputer Zero. It was taken for an install, so a package that had been cut
+# short was not finished and every update was refused.
+check("a simulated upgrade changes nothing", core.apt_changes(["apt-get", "-s", "-o", "Debug::NoLocking=1", "upgrade"]), False)
+check("nor one spelled out, or folded into other switches",
+      [core.apt_changes(["apt-get"] + a) for a in (["--simulate", "dist-upgrade"], ["-qsy", "install", "x"], ["--dry-run", "remove", "x"])],
+      [False, False, False])
+check("a listing and a refresh of the lists install nothing",
+      [core.apt_changes(a) for a in (["apt", "list", "--upgradable"], ["apt-get", "update"], ["apt-get"])], [False, False, False])
+check("an install, an upgrade and a removal do",
+      [core.apt_changes(a) for a in (["apt-get", "-y", "install", "/tmp/x.deb"], ["apt", "full-upgrade"], ["apt-get", "-y", "purge", "x"])],
+      [True, True, True])
+import subprocess  # noqa: E402
+stand_ins = os.path.join(work, "stand-ins")
+os.makedirs(stand_ins)
+with open(os.path.join(stand_ins, "apt-get"), "w") as out:
+    out.write("#!/bin/sh\nsleep 60\n")
+os.chmod(os.path.join(stand_ins, "apt-get"), 0o755)
+
+
+def running_apt(*arguments):
+    process = subprocess.Popen([os.path.join(stand_ins, "apt-get")] + list(arguments), stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        if subprocess.run(["pgrep", "-x", "apt-get"], capture_output=True).returncode == 0:
+            break
+        time.sleep(0.05)
+    return process
+
+
+def stop(process):
+    subprocess.run(["pkill", "-P", str(process.pid)], capture_output=True)
+    process.kill()
+    process.wait()
+
+
+check("with no apt or dpkg about, no package work is seen", core.package_work_running(), False)
+simulation = running_apt("-s", "-o", "Debug::NoLocking=1", "upgrade")
+check("a running update check is not package work", core.package_work_running(), False)
+# With the checker running and a package cut short, the repair goes ahead.
+asked = []
+real_names, real_sudo, real_worker = core.cut_short, core.can_sudo, core.worker_running
+core.cut_short = lambda listing=None: ["flintpkg"]
+core.can_sudo = lambda: True
+core.worker_running = lambda: False
+real_run_again = core.subprocess.run
+core.subprocess.run = lambda argv, **kw: (asked.append(argv) if "--configure" in argv else None) or real_run_again(
+    ["true"] if "--configure" in argv else argv, **kw)
+core.heal()
+check("the repair runs while the checker runs", [a[-2:] for a in asked], [["--configure", "flintpkg"]])
+core.subprocess.run = real_run_again
+stop(simulation)
+installing = running_apt("-y", "install", "/tmp/other.deb")
+check("a real install by somebody else is package work", core.package_work_running(), True)
+del asked[:]
+core.subprocess.run = lambda argv, **kw: (asked.append(argv) if "--configure" in argv else None) or real_run_again(
+    ["true"] if "--configure" in argv else argv, **kw)
+core.heal()
+check("and the repair keeps out of its way", asked, [])
+core.subprocess.run = real_run_again
+stop(installing)
+core.cut_short, core.can_sudo, core.worker_running = real_names, real_sudo, real_worker
+
 # --- following the worker -------------------------------------------------------
 check("no worker running", core.worker_running(), False)
 status = os.path.join(conf, "status-test.jsonl")
